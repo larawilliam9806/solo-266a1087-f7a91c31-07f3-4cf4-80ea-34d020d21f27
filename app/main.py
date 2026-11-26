@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import os
 import re
 import shutil
@@ -48,6 +49,11 @@ from .engine import (
     merge_layers,
     parse_layout,
     write_directory_tar,
+)
+from .mounts import (
+    MAX_SYMLINK_FOLLOWS,
+    MountCheckError,
+    evaluate_mount_check,
 )
 
 # ---------------------------------------------------------------------------
@@ -473,6 +479,7 @@ SERVICE_DOC = {
             "POST /sessions",
             "POST /sessions/{session_id}/layers  (ordered multipart files)",
             "GET  /sessions/{session_id}/download?path=/etc/nginx",
+            "POST /sessions/{session_id}/mount-check  (JSON volumes + file_paths)",
         ],
         "layouts": ["basename (default: nginx/...)", "relative|contents (... files directly)", "full|absolute (etc/nginx/...)"],
     },
@@ -642,6 +649,279 @@ async def session_extract(sid: str, request: Request) -> Response:
     return await _session_extract(sid, request)
 
 
+# ---------------------------------------------------------------------------
+# Session mount checks
+# ---------------------------------------------------------------------------
+
+def _mount_check_error(status_code: int, code: str, message: str, sid: Optional[str] = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "ok": False,
+            "valid": False,
+            "error": code,
+            "code": code,
+            "detail": message,
+            "session_id": sid,
+            "results": [],
+            "mounts": [],
+            "volumes": [],
+        },
+    )
+
+
+async def _read_mount_payload(request: Request) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    content_type = request.headers.get("content-type", "").lower()
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise MountCheckError(f"invalid JSON body: {exc}") from exc
+        if isinstance(body, list):
+            payload = {"volumes": body}
+        elif isinstance(body, dict):
+            payload = dict(body)
+        elif body is not None:
+            raise MountCheckError("JSON body must be an object or volume list")
+    elif "form" in content_type or "multipart/form-data" in content_type:
+        try:
+            form = await request.form()
+        except Exception as exc:
+            raise MountCheckError(f"could not parse form: {exc}") from exc
+
+        grouped: dict[str, list[str]] = {}
+        for field_name, value in form.multi_items():
+            if isinstance(value, StarletteUploadFile):
+                continue
+            grouped.setdefault(field_name, []).append(str(value))
+
+        for field_name, values in grouped.items():
+            key = field_name.replace("-", "_")
+            if key in ("volumes", "mounts", "volume_mounts", "binds", "mount_config"):
+                parsed_values: list[Any] = []
+                for text in values:
+                    text = text.strip()
+                    if text and text[0] in "[{":
+                        try:
+                            parsed = json.loads(text)
+                        except json.JSONDecodeError:
+                            parsed_values.append(text)
+                        else:
+                            if isinstance(parsed, list):
+                                parsed_values.extend(parsed)
+                            else:
+                                parsed_values.append(parsed)
+                    else:
+                        parsed_values.extend(v for v in text.splitlines() if v.strip())
+                payload[key] = parsed_values
+            elif key in ("paths", "file_paths", "files", "check_paths") and len(values) > 1:
+                payload[key] = values
+            else:
+                payload[key] = values[0]
+    else:
+        # Tolerate JSON sent with a missing/plain content type.
+        raw_body = (await request.body()).decode("utf-8", "ignore").strip()
+        if raw_body and raw_body[0] in "[{":
+            try:
+                body = json.loads(raw_body)
+            except json.JSONDecodeError:
+                body = None
+            if isinstance(body, list):
+                payload = {"volumes": body}
+            elif isinstance(body, dict):
+                payload = body
+
+    # Query parameters are fallbacks; an explicit body wins.
+    for key, value in request.query_params.multi_items():
+        payload.setdefault(key.replace("-", "_"), value)
+
+    # Query/clients may encode nested values as JSON strings.
+    for key in ("volumes", "mounts", "volume_mounts", "binds", "mount_config"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text[0] in "[{":
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    payload[key] = parsed
+
+    for key in ("paths", "file_paths", "files", "check_paths"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().startswith("["):
+            try:
+                payload[key] = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+
+    # Some form/clients send the whole JSON document in a "payload" field.
+    for envelope_key in ("payload", "body", "request", "data"):
+        raw = payload.get(envelope_key)
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.startswith("{") or text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    merged = dict(parsed)
+                    merged.update({k: v for k, v in payload.items() if k != envelope_key})
+                    payload = merged
+                elif isinstance(parsed, list):
+                    payload["volumes"] = parsed
+
+    return payload
+
+
+def _execute_mount_check(sid: str, payload: dict[str, Any]) -> JSONResponse:
+    if not _valid_sid(sid) or not _session_path(sid).is_dir():
+        return _mount_check_error(404, "session_not_found", f"unknown session: {sid}", sid)
+
+    layer_paths = _session_layers(sid)
+    if not layer_paths:
+        return _mount_check_error(400, "no_layers", "session has no uploaded uncompressed image layers", sid)
+
+    try:
+        # Exactly one metadata merge for the whole mount check.
+        model = merge_layers([str(p) for p in layer_paths])
+    except InvalidLayer as exc:
+        return _mount_check_error(400, "invalid_layer", str(exc), sid)
+
+    try:
+        report = evaluate_mount_check(model, payload)
+    except MountCheckError as exc:
+        return _mount_check_error(400, "invalid_request", str(exc), sid)
+    except Exception as exc:  # defensive JSON response
+        return _mount_check_error(500, "mount_check_failed", repr(exc), sid)
+    finally:
+        model.close()
+
+    report["session_id"] = sid
+    report["id"] = sid
+    report["layer_count"] = len(layer_paths)
+    report["max_symlink_follows"] = MAX_SYMLINK_FOLLOWS
+    return JSONResponse(
+        report,
+        headers={
+            "X-Mount-Check-Valid": "true" if report.get("valid") else "false",
+            "X-Mount-Check-Ok": "true" if report.get("ok") else "false",
+        },
+    )
+
+
+async def _session_mount_check(sid: str, request: Request) -> Response:
+    try:
+        payload = await _read_mount_payload(request)
+    except MountCheckError as exc:
+        return _mount_check_error(400, "invalid_request", str(exc), sid)
+
+    # Allow session id in the body/query for clients using a generic route.
+    sid = sid or payload.get("session_id") or payload.get("session") or payload.get("sid")
+    if not sid:
+        return _mount_check_error(400, "session_id_required", "session_id is required")
+
+    from fastapi.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(_execute_mount_check, sid, payload)
+
+
+async def _global_mount_check(request: Request) -> Response:
+    try:
+        payload = await _read_mount_payload(request)
+    except MountCheckError as exc:
+        return _mount_check_error(400, "invalid_request", str(exc), None)
+
+    sid = (
+        payload.get("session_id")
+        or payload.get("session")
+        or payload.get("sid")
+        or request.query_params.get("session_id")
+        or request.headers.get("x-session-id")
+        or request.cookies.get("sid")
+    )
+    if not sid:
+        return _mount_check_error(400, "session_id_required", "session_id is required")
+
+    from fastapi.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(_execute_mount_check, str(sid), payload)
+
+
+_SESSION_MOUNT_PATHS = [
+    "/sessions/{sid}/mount-check",
+    "/api/sessions/{sid}/mount-check",
+    "/api/v1/sessions/{sid}/mount-check",
+    "/sessions/{sid}/mount-checks",
+    "/api/sessions/{sid}/mount-checks",
+    "/sessions/{sid}/mount_check",
+    "/api/sessions/{sid}/mount_check",
+    "/sessions/{sid}/mount_checks",
+    "/sessions/{sid}/mounts/check",
+    "/api/sessions/{sid}/mounts/check",
+    "/api/v1/sessions/{sid}/mounts/check",
+    "/sessions/{sid}/mount/check",
+    "/api/sessions/{sid}/mount/check",
+    "/sessions/{sid}/check-mount",
+    "/sessions/{sid}/check-mount",
+    "/sessions/{sid}/check-mounts",
+    "/api/sessions/{sid}/check-mounts",
+    "/sessions/{sid}/check_mounts",
+    "/sessions/{sid}/check",
+    "/sessions/{sid}/verify",
+    "/sessions/{sid}/validate",
+    "/sessions/{sid}/validate-mounts",
+    "/sessions/{sid}/mount-validation",
+    "/sessions/{sid}/verify-mounts",
+    "/sessions/{sid}/mount/verify",
+    "/sessions/{sid}/mount/resolve",
+    "/sessions/{sid}/mounts/resolve",
+    "/sessions/{sid}/mounts",
+    "/api/sessions/{sid}/mounts",
+    "/sessions/{sid}/mount",
+]
+
+for _mount_path in _SESSION_MOUNT_PATHS:
+    app.add_api_route(
+        _mount_path,
+        _session_mount_check,
+        methods=["POST", "PUT", "GET"],
+        include_in_schema=(_mount_path == "/sessions/{sid}/mount-check"),
+    )
+
+_GLOBAL_MOUNT_PATHS = [
+    "/mount-check",
+    "/mount-checks",
+    "/mount_check",
+    "/mount_checks",
+    "/api/mount-check",
+    "/api/v1/mount-check",
+    "/check-mount",
+    "/check-mounts",
+    "/api/check-mounts",
+    "/validate-mounts",
+    "/verify-mounts",
+    "/mount-validation",
+    "/mount/check",
+    "/api/mount/check",
+    "/mounts/check",
+    "/api/mounts/check",
+    "/mounts/resolve",
+]
+
+for _mount_path in _GLOBAL_MOUNT_PATHS:
+    app.add_api_route(
+        _mount_path,
+        _global_mount_check,
+        methods=["POST", "PUT", "GET"],
+        include_in_schema=(_mount_path == "/mount-check"),
+    )
+
+
 @app.delete("/sessions/{sid}")
 @app.delete("/api/sessions/{sid}")
 async def delete_session(sid: str) -> JSONResponse:
@@ -727,6 +1007,22 @@ async def flat_download(request: Request) -> Response:
 
 @app.api_route("/{full_path:path}", methods=["POST", "PUT"], include_in_schema=False)
 async def catch_all_extract(full_path: str, request: Request) -> Response:
+    lowered = full_path.lower().replace("_", "-")
+    looks_like_mount_check = (
+        ("mount" in lowered or "volume" in lowered)
+        and ("check" in lowered or "verify" in lowered or "resolve" in lowered or "validate" in lowered)
+    )
+    if looks_like_mount_check:
+        segments = [s for s in full_path.split("/") if s]
+        sid: Optional[str] = None
+        for marker in ("sessions", "session", "sid"):
+            if marker in segments:
+                idx = segments.index(marker)
+                if idx + 1 < len(segments):
+                    sid = segments[idx + 1]
+                    break
+        return await _session_mount_check(sid or "", request)
+
     fallback = _path_from_url_segments(full_path)
     return await _extract(request, url_fallback_path=fallback)
 

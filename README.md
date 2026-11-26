@@ -157,7 +157,102 @@ curl -X DELETE http://localhost:8000/sessions/$SID
 
 ---
 
-## 4. 命令行
+## 4. 挂载检查 API
+
+配置卷会遮住镜像中挂载点下的原目录。创建会话并上传**未压缩 tar 层**后，可
+以静态合并一次镜像元数据（不解包），检查应用配置路径在挂载前后分别对应镜像
+里的哪个目录/文件。
+
+```bash
+SID=$(curl -s -X POST http://localhost:8000/sessions | jq -r .session_id)
+curl -F "layers=@layer1.tar" -F "layers=@layer2.tar" \
+  http://localhost:8000/sessions/$SID/layers
+
+curl -s -X POST \
+  http://localhost:8000/sessions/$SID/mount-check \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "volumes": [
+      {
+        "image_source_dir": "/config-nginx",
+        "mount_point": "/etc/nginx"
+      },
+      {
+        "image_source_dir": "/vhost",
+        "mount_point": "/etc/nginx/conf.d"
+      }
+    ],
+    "file_paths": [
+      "/etc/nginx/nginx.conf",
+      "/etc/nginx/conf.d/site.conf"
+    ]
+  }' | jq
+```
+
+也支持：
+
+- `POST /mount-check`、`/api/mount-check`、`/api/v1/mount-check`，在 JSON
+  中传 `"session_id"`；
+- `/sessions/{sid}/mount_check`、`/sessions/{sid}/mounts/check`、
+  `/sessions/{sid}/check-mounts` 等别名；
+- 字段别名 `source/source_dir/image_source/image_source_path`、
+  `mountpoint/mount_path/target/destination`，以及单个 `file_path/path`。
+
+请求规则：
+
+- 源目录和挂载点都必须是 POSIX 绝对路径；`.`、`..` 和重复斜杠会先做词法
+  规范化。
+- 挂载点不能是 `/`，同一次请求中不能重复。
+- 源目录必须是**挂载前合并镜像**中的真实目录；所有卷都读取该源目录内容，
+  不会把挂载后的视图反向写回源。
+- 挂载点及其每一级父路径在“当前已生效挂载”的视图中都必须是真实目录；符号
+  链接即使指向目录也不能作为挂载点或沿途目录。
+- 挂载按父级优先校验，因此支持 `/etc/nginx` 与 `/etc/nginx/conf.d` 这样的
+  嵌套挂载。
+- 同一路径解析最多跟随 40 个符号链接。绝对链接从容器根开始；相对链接从链接
+  所在的已解析容器目录开始；`..` 按已经解析出的位置回退，因此会撤销符号链接
+  展开带来的路径变化。
+
+每个 `results[]` 条目都包含 `before_mount` / `after_mount`（同时提供
+`before` / `after`、`pre_mount` / `post_mount` 别名）。每个阶段返回：
+
+```json
+{
+  "status": "ok",
+  "container_path": "/etc/nginx/nginx.conf",
+  "image_path": "/config-nginx/nginx.conf",
+  "kind": "file",
+  "symlinks_followed": 0
+}
+```
+
+`status` 常见值：
+
+- `ok`：解析成功；
+- `missing` / `code=not_found`：路径缺失；
+- `type_mismatch` / `code=not_a_directory`：沿途把普通文件等非目录当目录；
+- `too_many_links` / `code=too_many_links`：符号链接循环或超过 40 次上限；
+- `invalid_path`：提交的不是绝对路径。
+
+`mounts[]` / `volumes[]` 逐条给出源目录和挂载点校验结果；无效挂载会出现在
+`invalid_mount_points`。检查接口通常以 `200` 返回完整报告，用 `ok` / `valid`
+表示是否全部通过；会话不存在或没有层时分别返回 `404` / `400`。
+
+核心无框架实现位于 `app/mounts.py`，可直接调用：
+
+```python
+from app.mounts import check_mounts
+
+report = check_mounts(
+    ["layer1.tar", "layer2.tar"],
+    volumes=[{"source": "/config-nginx", "mountpoint": "/etc/nginx"}],
+    file_paths=["/etc/nginx/nginx.conf"],
+)
+```
+
+---
+
+## 5. 命令行
 
 ```bash
 python -m app.cli \
@@ -169,7 +264,7 @@ python -m app.cli \
 
 ---
 
-## 5. 合并与导出语义（实现说明）
+## 6. 合并与导出语义（实现说明）
 
 1. 路径统一规范化为根相对 POSIX 路径（去掉 `/`、`./`，折叠 `..`，
    但不逃逸虚拟根）。
@@ -196,7 +291,7 @@ python -m app.cli \
 
 ---
 
-## 6. 测试
+## 7. 测试
 
 ```bash
 pip install -r requirements.txt pytest httpx

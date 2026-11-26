@@ -870,3 +870,48 @@ def export_to_bytes(
     buf = io.BytesIO()
     stats = write_directory_tar(model, directory, buf, layout=layout)
     return buf.getvalue(), stats, model
+
+
+# ---------------------------------------------------------------------------
+# Mount-check facade
+# ---------------------------------------------------------------------------
+# The implementation lives in :mod:`app.mounts`; these lazy wrappers keep the
+# historical ``app.engine`` import path convenient without an import cycle.
+
+MAX_SYMLINK_FOLLOWS = 40
+MAX_LINKS = MAX_SYMLINK_FOLLOWS
+MAX_SYMLINKS = MAX_SYMLINK_FOLLOWS
+SYMLINK_LIMIT = MAX_SYMLINK_FOLLOWS
+
+
+def check_mounts(*args, **kwargs):
+    """Merge layers once and evaluate a mount check (lazy facade)."""
+    from .mounts import check_mounts as _check_mounts
+
+    return _check_mounts(*args, **kwargs)
+
+
+def evaluate_mount_check(model: MergedLayers, payload: dict):
+    """Evaluate a mount check against an already-merged model."""
+    from .mounts import evaluate_mount_check as _evaluate
+
+    return _evaluate(model, payload)
+
+
+def resolve_container_path(view, path: str):
+    """Symlink-aware container path resolution in a mount view."""
+    from .mounts import resolve_path as _resolve
+
+    return _resolve(view, path)
+
+
+def build_mount_view(model: MergedLayers, volumes):
+    """Build and return ``(mounts, view, source_cache)``."""
+    from .mounts import build_mount_plan as _build
+
+    return _build(model, volumes)
+
+
+check_volume_mounts = check_mounts
+verify_mounts = check_mounts
+resolve_mount_path = resolve_container_path
